@@ -1,4 +1,7 @@
-# Weekly restart: which day (MONDAY..SUNDAY or 1..7). Use "daily" to restart every day.
+# Set to false to disable every scheduled restart; only the overload protection below stays active.
+restart-enabled: true
+
+# Weekly restart: which day (MONDAY..SUNDAY or 1..7). Use "daily" to restart every day, "none" to disable.
 restart-day: MONDAY
 
 # Weekly restart time in 24-hour HH:mm format (default: 03:00)
@@ -13,18 +16,19 @@ warn-minutes: [30, 10, 5, 3, 1]
 # Broadcast a message every second during the last N seconds; 0 disables it
 final-countdown-seconds: 10
 
-# Restart when the server keeps falling behind (TPS stays below the threshold).
+# Server overload protection: restart when the server keeps falling behind (TPS stays below the threshold).
 lag-restart:
   enabled: true
-  # TPS below this value counts as "running behind"
+  # TPS below this value counts as "server overloaded"
   tps-threshold: 15.0
-  # How long TPS must stay below the threshold before a restart is scheduled
+  # How long TPS must stay below the threshold before the warning is broadcast
   sustain-seconds: 60
   # How often the TPS is sampled
   sample-interval-seconds: 10
-  # Warning countdown before the forced restart
+  # Countdown between the first warning and the shutdown (1-3600 seconds).
+  # Long countdowns are announced once per minute, the last "final-countdown-seconds" per second.
   countdown-seconds: 15
-  # Ignore lag right after startup (world loading is usually slow)
+  # Ignore overload right after startup (world loading is usually slow)
   grace-seconds: 120
 
 # Two restarts never happen closer than this; a restart inside the window is ignored

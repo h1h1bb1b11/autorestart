@@ -1,6 +1,6 @@
 name: AutoRestart
-version: '1.0.0'
+version: '1.2.0'
 main: com.autorestart.AutoRestartPlugin
 api-version: '1.21'
-description: 每天定时自动重启服务器，并提前广播公告与倒计时
+description: 可选的定时重启 + 服务器过载保护（持续低 TPS 时公告并在倒计时后重启）
 author: AutoRestart

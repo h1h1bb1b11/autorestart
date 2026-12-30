@@ -26,8 +26,8 @@ import java.util.Locale;
 
 /**
  * 自动重启插件：
- * 1. 每周在固定时间重启一次（restart-day + restart-time）；
- * 2. 服务器持续卡顿（TPS 低于阈值）时先公告，再强制重启；
+ * 1. 可选定时重启：每周固定时间（restart-day + restart-time），restart-enabled=false 时关闭；
+ * 2. 服务器过载（TPS 低于阈值并持续一段时间）时先公告，倒计时结束后关服重启；
  * 3. 两次重启间隔不足 min-restart-interval-hours 时跳过本次重启。
  */
 public final class AutoRestartPlugin extends JavaPlugin {
@@ -40,6 +40,8 @@ public final class AutoRestartPlugin extends JavaPlugin {
 
     private ZoneId zone;
     private LocalTime restartTime;
+    /** 是否启用定时重启；false 时只保留过载保护 */
+    private boolean scheduledEnabled = true;
     /** null 表示每天重启 */
     private DayOfWeek restartDay;
     private List<Integer> warnMinutes;
@@ -58,6 +60,8 @@ public final class AutoRestartPlugin extends JavaPlugin {
     private double lagLowSeconds;
     private long lagNextSampleAt;
     private int lagCountdownLeft;
+    /** 触发过载重启时的 TPS 文本，用于倒计时公告 */
+    private String lagTpsText = "?";
     private long lastTickAt;
 
     private BukkitTask ticker;
@@ -77,10 +81,14 @@ public final class AutoRestartPlugin extends JavaPlugin {
         computeNextRestart();
         // 每秒检查一次：定时重启倒计时、卡顿采样
         ticker = Bukkit.getScheduler().runTaskTimer(this, this::tick, 0L, 20L);
-        getLogger().info("下次自动重启时间: " + LOG_FORMAT.format(nextRestart));
+        if (scheduledEnabled) {
+            getLogger().info("下次自动重启时间: " + LOG_FORMAT.format(nextRestart));
+        } else {
+            getLogger().info("定时重启已关闭，仅保留过载保护");
+        }
         if (lagEnabled) {
-            getLogger().info("卡顿重启已启用: TPS < " + lagTpsThreshold + " 持续 "
-                    + lagSustainSeconds + " 秒后重启");
+            getLogger().info("过载保护已启用: TPS < " + lagTpsThreshold + " 持续 "
+                    + lagSustainSeconds + " 秒后公告，再过 " + lagCountdownSeconds + " 秒关服重启");
         }
     }
 
@@ -113,10 +121,17 @@ public final class AutoRestartPlugin extends JavaPlugin {
             }
         }
 
-        // restart-day: MONDAY..SUNDAY / 1..7，daily 表示每天
+        // restart-enabled: false 时不注册任何定时重启；restart-day 写 none 也可以关闭定时重启
+        scheduledEnabled = getConfig().getBoolean("restart-enabled", true);
+
+        // restart-day: MONDAY..SUNDAY / 1..7，daily 表示每天，none 表示关闭定时重启
         String dayStr = getConfig().getString("restart-day", "MONDAY");
         restartDay = null;
-        if (dayStr != null && !dayStr.isBlank() && !dayStr.trim().equalsIgnoreCase("daily")) {
+        String dayValue = dayStr == null ? "" : dayStr.trim().toLowerCase(Locale.ROOT);
+        if (dayValue.equals("none") || dayValue.equals("off") || dayValue.equals("false")
+                || dayValue.equals("disabled")) {
+            scheduledEnabled = false;
+        } else if (!dayValue.isEmpty() && !dayValue.equals("daily")) {
             try {
                 String value = dayStr.trim().toUpperCase(Locale.ROOT);
                 int index = parseDayNumber(value);
@@ -144,7 +159,7 @@ public final class AutoRestartPlugin extends JavaPlugin {
         lagSampleSeconds = Math.max(1, getConfig().getInt("lag-restart.sample-interval-seconds", 10));
         lagSustainSeconds = Math.max(lagSampleSeconds,
                 getConfig().getInt("lag-restart.sustain-seconds", 60));
-        lagCountdownSeconds = Math.max(1, Math.min(120,
+        lagCountdownSeconds = Math.max(1, Math.min(3600,
                 getConfig().getInt("lag-restart.countdown-seconds", 15)));
         lagGraceUntil = System.currentTimeMillis()
                 + Math.max(0, getConfig().getInt("lag-restart.grace-seconds", 120)) * 1000L;
@@ -192,6 +207,11 @@ public final class AutoRestartPlugin extends JavaPlugin {
 
     /** 计算下一次定时重启：每周模式取下一个指定星期，daily 模式取下一个时间点 */
     private void computeNextRestart() {
+        if (!scheduledEnabled) {
+            nextRestart = null;
+            lastRemaining = Long.MAX_VALUE;
+            return;
+        }
         ZonedDateTime now = ZonedDateTime.now(zone);
         ZonedDateTime candidate = now.toLocalDate().atTime(restartTime).atZone(zone);
         if (restartDay == null) {
@@ -216,10 +236,17 @@ public final class AutoRestartPlugin extends JavaPlugin {
         }
         long nowMs = System.currentTimeMillis();
 
-        // 卡顿重启倒计时：每秒播报，结束后直接重启
+        // 过载重启倒计时：只在整分钟和最后几秒公告，结束后直接关服重启
         if (lagCountdownLeft > 0) {
-            announce(Lang.tr("lag-warning-seconds", "seconds", lagCountdownLeft));
             lagCountdownLeft--;
+            if (lagCountdownLeft > 0) {
+                if (lagCountdownLeft % 60 == 0) {
+                    announce(Lang.tr("lag-warning-minutes",
+                            "tps", lagTpsText, "minutes", lagCountdownLeft / 60));
+                } else if (lagCountdownLeft <= finalCountdownSeconds) {
+                    announce(Lang.tr("lag-warning-seconds", "seconds", lagCountdownLeft));
+                }
+            }
             lastTickAt = nowMs;
             if (lagCountdownLeft == 0) {
                 performRestart();
@@ -227,35 +254,37 @@ public final class AutoRestartPlugin extends JavaPlugin {
             return;
         }
 
-        long remaining = Duration.between(ZonedDateTime.now(zone), nextRestart).toSeconds();
-        if (remaining <= 0) {
-            if (canRestartNow()) {
-                performRestart();
+        if (scheduledEnabled) {
+            long remaining = Duration.between(ZonedDateTime.now(zone), nextRestart).toSeconds();
+            if (remaining <= 0) {
+                if (canRestartNow()) {
+                    performRestart();
+                    return;
+                }
+                getLogger().info("到达定时重启时间，但距上次重启不足 " + minIntervalHours
+                        + " 小时，跳过本次重启");
+                computeNextRestart();
+                getLogger().info("下次自动重启时间: " + LOG_FORMAT.format(nextRestart));
                 return;
             }
-            getLogger().info("到达定时重启时间，但距上次重启不足 " + minIntervalHours
-                    + " 小时，跳过本次重启");
-            computeNextRestart();
-            getLogger().info("下次自动重启时间: " + LOG_FORMAT.format(nextRestart));
-            return;
-        }
 
-        long previous = lastRemaining == Long.MAX_VALUE ? remaining + 1 : lastRemaining;
+            long previous = lastRemaining == Long.MAX_VALUE ? remaining + 1 : lastRemaining;
 
-        // 分钟级公告：只在本秒跨过阈值时播报一次
-        for (int minutes : warnMinutes) {
-            long threshold = minutes * 60L;
-            if (previous > threshold && remaining <= threshold) {
-                announce(Lang.tr("restart-warning-minutes", "minutes", minutes));
+            // 分钟级公告：只在本秒跨过阈值时播报一次
+            for (int minutes : warnMinutes) {
+                long threshold = minutes * 60L;
+                if (previous > threshold && remaining <= threshold) {
+                    announce(Lang.tr("restart-warning-minutes", "minutes", minutes));
+                }
             }
-        }
 
-        // 最后几秒逐秒倒计时
-        if (finalCountdownSeconds > 0 && remaining <= finalCountdownSeconds && remaining < previous) {
-            announce(Lang.tr("restart-warning-seconds", "seconds", remaining));
-        }
+            // 最后几秒逐秒倒计时
+            if (finalCountdownSeconds > 0 && remaining <= finalCountdownSeconds && remaining < previous) {
+                announce(Lang.tr("restart-warning-seconds", "seconds", remaining));
+            }
 
-        lastRemaining = remaining;
+            lastRemaining = remaining;
+        }
 
         checkLag(nowMs);
         lastTickAt = nowMs;
@@ -274,7 +303,7 @@ public final class AutoRestartPlugin extends JavaPlugin {
         }
 
         lagLowSeconds += lagSampleSeconds;
-        getLogger().info(String.format(Locale.ROOT, "服务器负载偏低: TPS %.1f（%d/%d 秒）",
+        getLogger().info(String.format(Locale.ROOT, "服务器过载: TPS %.1f（%d/%d 秒）",
                 tps, (int) lagLowSeconds, lagSustainSeconds));
         if (lagLowSeconds < lagSustainSeconds) {
             return;
@@ -282,13 +311,18 @@ public final class AutoRestartPlugin extends JavaPlugin {
 
         lagLowSeconds = 0;
         if (!canRestartNow()) {
-            getLogger().info("负载过低但距上次重启不足 " + minIntervalHours + " 小时，忽略本次重启");
+            getLogger().info("服务器过载但距上次重启不足 " + minIntervalHours + " 小时，忽略本次重启");
             return;
         }
+        lagTpsText = String.format(Locale.ROOT, "%.1f", tps);
         lagCountdownLeft = lagCountdownSeconds;
-        announce(Lang.tr("lag-warning",
-                "tps", String.format(Locale.ROOT, "%.1f", tps),
-                "seconds", lagCountdownLeft));
+        if (lagCountdownLeft >= 60) {
+            // 长倒计时先按分钟公告一次，之后每分钟一次
+            announce(Lang.tr("lag-warning-minutes",
+                    "tps", lagTpsText, "minutes", (lagCountdownLeft + 59) / 60));
+        } else {
+            announce(Lang.tr("lag-warning", "tps", lagTpsText, "seconds", lagCountdownLeft));
+        }
     }
 
     /** 读取服务器 TPS；不可用时用调度器的实际间隔估算 */

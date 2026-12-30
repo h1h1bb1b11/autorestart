@@ -16,5 +16,8 @@ restart-warning-seconds: "The server will restart in {seconds} seconds!"
 # Shown when the server keeps running behind, {tps} is the current TPS, {seconds} is the countdown
 lag-warning: "The server is falling behind (TPS {tps}). Restarting in {seconds} seconds to recover."
 
+# Minute-level announcement for long overload countdowns, {tps} is the TPS, {minutes} is the time left
+lag-warning-minutes: "Server overloaded (TPS {tps}). Shutting down in {minutes} minutes."
+
 # Per-second countdown for the lag restart, {seconds} is the number of seconds left
 lag-warning-seconds: "Server overloaded, restarting in {seconds} seconds!"
